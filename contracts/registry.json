@@ -1,0 +1,55 @@
+{
+  "note": "Contract addresses and WASM hashes are published here within 24 hours of each deployment.",
+  "testnet": {
+    "reward_contract": {
+      "address": null,
+      "wasm_hash": null,
+      "deployed_at": null,
+      "tx_id": null
+    },
+    "fund_pool_contract": {
+      "address": null,
+      "wasm_hash": null,
+      "deployed_at": null,
+      "tx_id": null
+    },
+    "verification_oracle_contract": {
+      "address": null,
+      "wasm_hash": null,
+      "deployed_at": null,
+      "tx_id": null
+    },
+    "governance_contract": {
+      "address": null,
+      "wasm_hash": null,
+      "deployed_at": null,
+      "tx_id": null
+    }
+  },
+  "mainnet": {
+    "reward_contract": {
+      "address": null,
+      "wasm_hash": null,
+      "deployed_at": null,
+      "tx_id": null
+    },
+    "fund_pool_contract": {
+      "address": null,
+      "wasm_hash": null,
+      "deployed_at": null,
+      "tx_id": null
+    },
+    "verification_oracle_contract": {
+      "address": null,
+      "wasm_hash": null,
+      "deployed_at": null,
+      "tx_id": null
+    },
+    "governance_contract": {
+      "address": null,
+      "wasm_hash": null,
+      "deployed_at": null,
+      "tx_id": null
+    }
+  }
+}

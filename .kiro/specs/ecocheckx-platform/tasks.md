@@ -1,0 +1,354 @@
+# Implementation Plan: ECOCheckX Platform
+
+## Overview
+
+Full build of the ECOCheckX Stellar-powered eco-reporting dApp, from project scaffolding through mainnet deployment. Tasks are organized in 15 phases that build incrementally — each phase produces working, integrated code before the next begins.
+
+## Tasks
+
+- [ ] 1. Project scaffolding and dev environment
+  - [ ] 1.1 Initialize monorepo structure with workspaces
+    - Create root `package.json` with workspaces: `apps/pwa`, `apps/dashboard`, `services/api-gateway`, `services/oracle`, `services/image-analysis`, `services/notifications`
+    - Add root `.gitignore`, `LICENSE` (MIT), `README.md`, `CONTRIBUTING.md`, `CHANGELOG.md`
+    - _Requirements: 14.1, 14.6_
+  - [ ] 1.2 Set up Soroban contract workspace
+    - Run `cargo new --lib contracts/reward_contract`, `fund_pool_contract`, `verification_oracle_contract`, `governance_contract`
+    - Add root `Cargo.toml` workspace referencing all four contract crates
+    - Add `soroban-sdk` dependency to each crate
+    - _Requirements: 10.1_
+  - [ ] 1.3 Create Docker Compose dev environment
+    - Write `docker-compose.yml` with services: `postgres`, `redis`, `ipfs` (go-ipfs), `horizon-proxy` (Stellar Quickstart image), `api-gateway`, `oracle`, `image-analysis`, `notifications`
+    - Add `.env.example` with all required environment variables
+    - Write `scripts/dev-setup.sh` that runs `docker compose up -d` and seeds the DB
+    - _Requirements: 14.3_
+  - [ ] 1.4 Configure TypeScript for Node.js services
+    - Add shared `tsconfig.base.json` at repo root; extend it in each service
+    - Add `eslint`, `prettier`, and `vitest` configs at root
+    - _Requirements: 14.2_
+
+- [ ] 2. Database schema and migrations
+  - [ ] 2.1 Set up migration tooling and initial schema
+    - Add `node-pg-migrate` (or `db-migrate`) to `services/api-gateway`
+    - Write migration `001_initial_schema.sql` implementing all tables from the design: `users`, `reports`, `verifications`, `events`, `event_tasks`, `event_participants`, `reward_transactions`, `badges`, `governance_proposals`, `api_keys`
+    - Add indexes on `reports(reporter_id)`, `reports(status)`, `reports(created_at)`, `verifications(report_id)`, `verifications(expires_at)`, `event_participants(event_id)`
+    - _Requirements: 2.1–2.9, 3.1–3.9, 4.1–4.9, 6.1–6.9_
+  - [ ] 2.2 Add PostGIS extension and geospatial indexes
+    - Write migration `002_postgis.sql` enabling PostGIS and adding a `GEOGRAPHY(POINT)` column to `reports` for proximity queries
+    - Add spatial index on `reports(location)`
+    - _Requirements: 2.1, 6.2_
+  - [ ]* 2.3 Write property tests for schema constraints
+    - **Property 1: Referential integrity — every report's reporter_id references a valid user**
+    - **Validates: Requirements 2.1**
+    - Use `pg` client in Vitest to assert FK violations are rejected
+
+- [ ] 3. Soroban smart contracts
+  - [ ] 3.1 Implement `reward_contract`
+    - Implement `RewardContractTrait`: `initialize`, `distribute_report_reward`, `distribute_task_reward`, `distribute_verifier_reward`, `pause`, `unpause`, `get_config`, `get_total_distributed`
+    - Implement `RewardConfig` and `LitterCategory` types from design
+    - Enforce idempotency via `env.storage().persistent().has(report_id)` guard
+    - Implement daily cap enforcement per user address
+    - Implement circuit-breaker `paused` flag check on every distribution function
+    - Implement sponsored transaction path for unactivated wallets
+    - _Requirements: 4.1–4.9, 10.1–10.8, 13.5_
+  - [ ]* 3.2 Write property tests for `reward_contract`
+    - **Property 2: Idempotency — calling `distribute_report_reward` twice with the same report_id produces exactly one transfer**
+    - **Validates: Requirements 13.5**
+    - **Property 3: Daily cap — total rewards to one address in a simulated day never exceed `daily_cap_xlm`**
+    - **Validates: Requirements 4.4**
+    - Use Soroban SDK test framework (`soroban_sdk::testutils`)
+  - [ ] 3.3 Implement `fund_pool_contract`
+    - Implement `FundPoolContractTrait`: `initialize`, `deposit`, `withdraw`, `get_balance`, `get_deposit_history`, `schedule_release`
+    - Enforce multi-sig withdrawal policy (`min_signers` out of `admins` vec)
+    - Reject unauthorized withdrawals and emit security alert event
+    - Implement time-locked release schedule logic
+    - _Requirements: 5.1–5.7, 10.1_
+  - [ ]* 3.4 Write property tests for `fund_pool_contract`
+    - **Property 4: Multi-sig enforcement — a withdrawal with fewer than `min_signers` valid signers always returns an error**
+    - **Validates: Requirements 5.3**
+    - **Property 5: Balance conservation — sum of all deposits minus sum of all approved withdrawals equals `get_balance`**
+    - **Validates: Requirements 5.1, 5.2**
+  - [ ] 3.5 Implement `verification_oracle_contract`
+    - Implement `VerificationOracleContractTrait`: `initialize`, `record_verification`, `record_event_completion`, `get_verification`
+    - Store `VerificationRecord` with oracle signature and timestamp
+    - Emit structured events on verification and event completion
+    - Cross-call `reward_contract.distribute_report_reward` on valid verdict
+    - _Requirements: 3.3, 3.4, 7.6, 10.1_
+  - [ ]* 3.6 Write property tests for `verification_oracle_contract`
+    - **Property 6: Reward trigger — every `record_verification` call with `Verdict::Valid` results in a reward distribution call to the reward contract**
+    - **Validates: Requirements 3.3, 4.1**
+  - [ ] 3.7 Implement `governance_contract`
+    - Implement `GovernanceContractTrait`: `propose`, `vote`, `execute`, `get_proposal`
+    - Enforce 72-hour minimum voting period
+    - Enforce 10% quorum of circulating supply
+    - Auto-reject proposals that would reduce Fund_Pool reserve below safety floor
+    - Emit on-chain log events for proposals, votes, and executions
+    - _Requirements: 12.1–12.7_
+  - [ ]* 3.8 Write property tests for `governance_contract`
+    - **Property 7: Voting period — `execute` always fails if called before `voting_ends_at`**
+    - **Validates: Requirements 12.2**
+    - **Property 8: Quorum — a proposal with total votes below 10% of supply is never executable**
+    - **Validates: Requirements 12.3**
+  - [ ] 3.9 Checkpoint — all contract tests pass at ≥90% line coverage
+    - Run `cargo test` across all contract crates; verify coverage with `cargo-tarpaulin`
+    - Ensure all tests pass, ask the user if questions arise.
+    - _Requirements: 10.6_
+
+- [ ] 4. API gateway core
+  - [ ] 4.1 Bootstrap Fastify application
+    - Scaffold `services/api-gateway/src/index.ts` with Fastify instance, plugin registration, graceful shutdown
+    - Register `@fastify/jwt`, `@fastify/rate-limit` (60 req/min per user, HTTP 429), `@fastify/cors`, `@fastify/swagger` (OpenAPI 3.0)
+    - Wire PostgreSQL pool (`pg`) and Redis client (`ioredis`)
+    - _Requirements: 13.1, 14.2_
+  - [ ] 4.2 Implement auth routes (`/api/v1/auth/*`)
+    - `POST /auth/register` — email+password or OAuth (Google/Apple); create Stellar keypair if none provided; fund minimum reserve via sponsored transaction; store `email_hash` (SHA-256), `stellar_public_key`
+    - `POST /auth/login` — issue JWT; enforce account lock after 5 failed attempts in 10 min (15-min lockout)
+    - `POST /auth/oauth/callback` — handle OAuth code exchange
+    - Encrypt PII at rest (AES-256 via `node:crypto`)
+    - _Requirements: 1.1–1.8, 13.6_
+  - [ ]* 4.3 Write unit tests for auth routes
+    - Test registration conflict returns error without revealing email existence (req 1.5)
+    - Test account lockout after 5 failed logins
+    - Test JWT issuance and expiry
+    - _Requirements: 1.5, 13.6_
+  - [ ] 4.4 Implement report routes (`/api/v1/reports/*`)
+    - `POST /reports` — validate GPS accuracy field, require photo, upload to IPFS, store report row, return unique ID within 5 s; enforce Sybil check (>20 reports/hour within 50 m radius → flag + suspend)
+    - `GET /reports/:id` — return report status and on-chain tx ID
+    - Implement offline queue drain endpoint (`POST /reports/batch`) for service worker sync
+    - _Requirements: 2.1–2.9_
+  - [ ]* 4.5 Write property tests for report submission
+    - **Property 9: Sybil threshold — submitting 21 reports from the same GPS cluster within 1 hour always sets `sybil_flagged=true` and suspends reward eligibility**
+    - **Validates: Requirements 2.7**
+  - [ ] 4.6 Implement event routes (`/api/v1/events/*`)
+    - `POST /events` — create event, validate required fields, enforce max 5 active events per organizer, create escrow account on Stellar
+    - `GET /events` — list/filter by location radius and status
+    - `POST /events/:id/join` — record join on-chain, reserve reward allocation from escrow
+    - `POST /events/:id/tasks/:taskId/complete` — accept photo evidence, trigger verification flow
+    - `DELETE /events/:id` — cancel event, return escrow funds to Fund_Pool within 60 s
+    - _Requirements: 6.1–6.9_
+  - [ ] 4.7 Implement reward and leaderboard routes
+    - `GET /api/v1/rewards/history` — paginated reward transaction history with stellar_tx_id
+    - `GET /api/v1/leaderboard` — global / regional / event views, sorted by contribution_score
+    - Implement contribution_score update logic (weighted sum per req 8.2) triggered after each verified report or completed task
+    - _Requirements: 4.9, 8.1–8.6_
+  - [ ] 4.8 Implement data feed routes (`/api/v1/datafeed`)
+    - `GET /datafeed` — GeoJSON and CSV export with filters: date range, bounding box, category
+    - Sign response payload with oracle Ed25519 keypair
+    - Issue API keys for registered consumers with configurable rate limits and scopes
+    - _Requirements: 7.1–7.8_
+  - [ ] 4.9 Implement fund pool stats route (`GET /api/v1/fundpool`)
+    - Read balance from `fund_pool_contract` via Horizon; compute 30-day rolling average; return inflows, outflows, balance, projected runway
+    - _Requirements: 5.5_
+  - [ ] 4.10 Implement withdrawal route (`POST /api/v1/withdraw`)
+    - Validate minimum withdrawal amount; redirect to SEP-24 interactive flow URL; store pending withdrawal record
+    - _Requirements: 11.1–11.6_
+  - [ ] 4.11 Checkpoint — API gateway integration tests pass
+    - Ensure all tests pass, ask the user if questions arise.
+
+- [ ] 5. Verification oracle service
+  - [ ] 5.1 Implement verifier assignment logic
+    - Query users with `contribution_score >= threshold` and `role = 'verifier'`; randomly assign 3 verifiers per report; insert rows into `verifications` with `expires_at = NOW() + 48h`
+    - _Requirements: 3.1, 3.2_
+  - [ ] 5.2 Implement vote collection and majority verdict
+    - `POST /internal/verifications/:id/vote` — record verifier verdict; after 3 votes (or 2 matching), compute majority; call `verification_oracle_contract.record_verification`
+    - Implement 48-hour expiry reassignment job (cron every 15 min)
+    - Update verifier accuracy rate; demote to reporter if accuracy < 70% over 30 days
+    - _Requirements: 3.3–3.7_
+  - [ ]* 5.3 Write property tests for verdict computation
+    - **Property 10: Majority rule — any combination of 2 "valid" votes out of 3 always produces `Verdict::Valid`**
+    - **Validates: Requirements 3.3**
+    - **Property 11: Reassignment — a verifier row with `expires_at < NOW()` and no verdict is always reassigned within the next cron cycle**
+    - **Validates: Requirements 3.5**
+  - [ ] 5.4 Implement auto-approval oracle path
+    - If image analysis confidence > configurable threshold, call `record_verification` directly without human verifier assignment
+    - _Requirements: 3.9_
+
+- [ ] 6. Image analysis service
+  - [ ] 6.1 Implement image analysis HTTP service
+    - Scaffold `services/image-analysis/src/index.ts` as a Fastify microservice
+    - `POST /analyze` — accept IPFS hash or base64 image; call Google Vision API (or CLIP model); return `{ litter_detected, confidence, flags }`
+    - Compress/resize image to ≤500 KB before analysis if needed
+    - _Requirements: 3.8, 9.7_
+  - [ ]* 6.2 Write unit tests for image analysis service
+    - Test that a non-litter image returns `litter_detected: false`
+    - Test that a litter image above threshold returns `litter_detected: true` with confidence > threshold
+    - Test that oversized images are compressed before upload
+    - _Requirements: 3.8_
+
+- [ ] 7. Mobile PWA client
+  - [ ] 7.1 Bootstrap React + Vite PWA
+    - Scaffold `apps/pwa` with `vite`, `react`, `react-router-dom`, `@tanstack/react-query`, `vite-plugin-pwa`
+    - Configure service worker with Workbox for background sync (offline report queue)
+    - Add `manifest.json` for installability on Android and iOS
+    - Set up i18n with `react-i18next`; add locale files for English, French, Swahili, Arabic
+    - _Requirements: 9.1–9.8_
+  - [ ] 7.2 Implement AuthFlow screens
+    - Registration (email/password + OAuth buttons), login, wallet linking
+    - CAPTCHA/proof-of-work challenge for new accounts (first 7 days)
+    - Device fingerprint capture (`@fingerprintjs/fingerprintjs`) stored as hash
+    - _Requirements: 1.1–1.4, 13.2, 13.4_
+  - [ ] 7.3 Implement ReportFlow
+    - GPS capture with accuracy check (≤10 m); photo capture with compression to ≤500 KB; category selector; 500-char description field
+    - Offline queue: store report in IndexedDB; service worker background sync on reconnect
+    - Duplicate GPS confirmation dialog (same location within 24 h)
+    - _Requirements: 2.1–2.9, 9.3, 9.8, 13.3_
+  - [ ]* 7.4 Write property tests for photo compression
+    - **Property 12: Compression invariant — any input photo processed by the compression function produces an output ≤500 KB**
+    - **Validates: Requirements 2.2, 9.7**
+  - [ ] 7.5 Implement EventMap screen
+    - Mapbox GL interactive map showing available events within configurable radius
+    - Event detail sheet: join button, task list, participant count, full indicator
+    - Task completion flow: photo capture → submit evidence
+    - _Requirements: 6.2, 6.6, 6.7, 6.9_
+  - [ ] 7.6 Implement WalletView screen
+    - Balance display (XLM + custom tokens), reward history list with stellar_tx_id links
+    - SEP-24 withdrawal flow: fee/rate display → in-app browser redirect to Anchor
+    - _Requirements: 4.9, 11.1–11.6_
+  - [ ] 7.7 Implement Leaderboard screen
+    - Global / regional / event tabs; badge display; public profile URL share
+    - _Requirements: 8.1–8.6_
+  - [ ] 7.8 Implement push notification handling
+    - Register FCM service worker; handle incoming push events for: report confirmed, reward received, badge earned, withdrawal status
+    - _Requirements: 2.9, 4.1, 8.5_
+  - [ ] 7.9 Checkpoint — PWA Lighthouse audit ≥80 on simulated 3G
+    - Run `lighthouse` CLI against local build; fix performance regressions
+    - Ensure all tests pass, ask the user if questions arise.
+    - _Requirements: 9.1, 9.4_
+
+- [ ] 8. Analytics dashboard
+  - [ ] 8.1 Bootstrap React analytics app
+    - Scaffold `apps/dashboard` with `vite`, `react`, `recharts`, `mapbox-gl`, `react-map-gl`, `react-pdf`
+    - Configure unauthenticated public access; add NGO/government login for PDF export
+    - _Requirements: 15.1_
+  - [ ] 8.2 Implement aggregate metrics panel
+    - Fetch from `GET /api/v1/datafeed` every 5 minutes; display: total verified reports by category, total events completed, total waste collected, total unique contributors, total rewards distributed
+    - _Requirements: 15.2_
+  - [ ] 8.3 Implement interactive heatmap
+    - Mapbox GL heatmap layer of verified reports and events; filter controls: date range, country, litter category
+    - _Requirements: 15.3_
+  - [ ] 8.4 Implement Fund Pool trend charts
+    - Recharts time-series of Fund_Pool inflows, outflows, balance; sourced from `GET /api/v1/fundpool`
+    - _Requirements: 15.6_
+  - [ ] 8.5 Implement PDF impact report export
+    - Authenticated `POST /api/v1/reports/export` endpoint: accepts date range + geo scope, queries Data_Feed, generates PDF via `react-pdf` server-side, embeds SHA-256 hash of data + oracle signature as cryptographic proof
+    - _Requirements: 15.4, 15.5_
+
+- [ ] 9. Notification service
+  - [ ] 9.1 Implement notification service
+    - Scaffold `services/notifications/src/index.ts`
+    - Implement FCM push dispatch for: report confirmed, reward received, badge earned, withdrawal status, fund pool alert
+    - Implement SMS dispatch via Africa's Talking / Twilio for markets without reliable push
+    - Subscribe to internal event bus (Redis pub/sub) for trigger events
+    - _Requirements: 2.9, 4.1, 5.4, 8.5, 11.4_
+  - [ ]* 9.2 Write unit tests for notification dispatch
+    - Test that a `report.verified` event triggers a push notification to the reporter within 60 s
+    - Test that a fund pool alert fires when balance drops below 10% of 30-day average
+    - _Requirements: 2.9, 5.4_
+
+- [ ] 10. Anchor and mobile-money integration
+  - [ ] 10.1 Implement SEP-24 withdrawal flow in API gateway
+    - `POST /api/v1/withdraw` — validate min withdrawal amount; fetch SEP-24 interactive URL from Anchor; return URL to client
+    - Background job: poll Anchor SEP-24 status endpoint every 30 s; on completion notify user; on failure return tokens to wallet and notify with error message within 60 s
+    - Display estimated fee and exchange rate before confirmation (fetched from Anchor `/info` endpoint)
+    - _Requirements: 11.1–11.6_
+  - [ ]* 10.2 Write integration tests for SEP-24 flow
+    - Mock Anchor server; test happy path: withdrawal initiated → status polling → completion notification
+    - Test failure path: Anchor returns error → tokens returned to wallet → user notified
+    - _Requirements: 11.4, 11.5_
+
+- [ ] 11. Governance contract and admin tools
+  - [ ] 11.1 Implement governance API routes
+    - `POST /api/v1/governance/proposals` — submit proposal, enforce 72-hour voting period
+    - `POST /api/v1/governance/proposals/:id/vote` — cast token-weighted vote
+    - `POST /api/v1/governance/proposals/:id/execute` — execute passed proposal via contract call
+    - `GET /api/v1/governance/proposals` — list proposals with status, votes, outcomes
+    - _Requirements: 12.1–12.5_
+  - [ ] 11.2 Implement admin parameter configuration endpoints
+    - `PATCH /api/v1/admin/config` — update daily reward caps, Sybil thresholds, API rate limits, KYC thresholds; require multi-sig approval header; no governance vote needed
+    - _Requirements: 12.6_
+  - [ ] 11.3 Implement badge issuance logic
+    - After each contribution_score update, check milestone thresholds (first report, 10 reports, first event, top-10 regional); if milestone reached, issue non-transferable Stellar token badge via Horizon; record in `badges` table; trigger push notification
+    - _Requirements: 8.4, 8.5_
+
+- [ ] 12. Security hardening and anti-abuse
+  - [ ] 12.1 Implement rate limiting and account lockout
+    - Verify `@fastify/rate-limit` is enforcing 60 req/min per user with HTTP 429
+    - Verify login lockout: 5 failed attempts in 10 min → 15-min lock stored in Redis
+    - _Requirements: 13.1, 13.6_
+  - [ ] 12.2 Implement device fingerprint deduplication
+    - On registration and login, hash device fingerprint; query `users` for existing hash; flag duplicates for Admin review
+    - _Requirements: 13.2_
+  - [ ] 12.3 Implement KYC gate for withdrawals above threshold
+    - Before processing withdrawal, check `kyc_status`; if `none` and amount > configurable threshold, redirect to KYC_Service (Persona / Smile Identity) flow
+    - _Requirements: 1.6_
+  - [ ] 12.4 Implement account deletion and anonymization
+    - `DELETE /api/v1/users/me` — soft-delete user; schedule anonymization job to run within 30 days; replace PII fields with null/hash; preserve on-chain references with anonymized identifier
+    - _Requirements: 1.8_
+  - [ ] 12.5 Add dependency vulnerability scanning
+    - Add `npm audit --audit-level=high` and `cargo audit` steps to CI; fail pipeline on critical/high CVEs
+    - _Requirements: 13.7_
+
+- [ ] 13. CI/CD pipeline and open-source setup
+  - [ ] 13.1 Set up GitHub Actions workflows
+    - `ci.yml` — on PR: lint, type-check, unit tests, contract tests, `npm audit`, `cargo audit`, OpenAPI spec sync check
+    - `deploy-testnet.yml` — on merge to `main`: build contracts (`cargo build --target wasm32-unknown-unknown --release`), deploy to Stellar testnet via `soroban contract deploy`, update `contracts/registry.json` with address + WASM hash
+    - `deploy-mainnet.yml` — manual trigger with required approvals: deploy contracts to mainnet, tag release, update changelog
+    - _Requirements: 14.1–14.6, 10.5_
+  - [ ] 13.2 Implement OpenAPI spec sync check
+    - Add CI step that generates OpenAPI spec from Fastify routes (`fastify-swagger`) and diffs against committed `openapi.yaml`; fail if out of sync
+    - _Requirements: 14.2_
+  - [ ] 13.3 Write contract registry updater script
+    - `scripts/update-registry.ts` — reads deployed contract address and WASM hash from `soroban contract deploy` output; writes to `contracts/registry.json`; commits and pushes within CI
+    - _Requirements: 10.5, 14.5_
+  - [ ] 13.4 Checkpoint — full CI pipeline passes on a clean branch
+    - Ensure all tests pass, ask the user if questions arise.
+
+- [ ] 14. Testnet deployment and QA
+  - [ ] 14.1 Deploy all Soroban contracts to Stellar testnet
+    - Run `deploy-testnet.yml` workflow; verify contract addresses in `contracts/registry.json`
+    - Initialize contracts with testnet admin keypairs and Fund_Pool seed funding
+    - _Requirements: 10.1, 10.5_
+  - [ ] 14.2 Deploy API gateway and services to staging environment
+    - Apply Kubernetes manifests (or Docker Compose on staging VM); run DB migrations; verify health endpoints
+    - _Requirements: 7.7_
+  - [ ] 14.3 Deploy PWA and dashboard to CDN staging
+    - Build and deploy `apps/pwa` and `apps/dashboard` to staging CDN; verify PWA installability on Android and iOS
+    - _Requirements: 9.2_
+  - [ ] 14.4 Run end-to-end automated test suite against testnet
+    - Write Playwright tests covering: register → submit report → verify → receive reward → withdraw (SEP-24 mock)
+    - Write Playwright tests covering: create event → join → complete task → receive reward
+    - _Requirements: 2.5, 4.1, 6.4, 11.4_
+  - [ ]* 14.5 Write property tests for end-to-end reward flow
+    - **Property 13: Reward conservation — total XLM transferred to reporters + verifiers + participants equals total XLM debited from Fund_Pool across any sequence of operations**
+    - **Validates: Requirements 4.1, 4.6, 5.1**
+  - [ ] 14.6 Checkpoint — all testnet QA checks pass
+    - Ensure all tests pass, ask the user if questions arise.
+
+- [ ] 15. Mainnet deployment and production readiness
+  - [ ] 15.1 Publish third-party security audit report
+    - Integrate audit findings; publish audit report PDF in `docs/audit/` in the repository
+    - _Requirements: 10.7_
+  - [ ] 15.2 Deploy contracts to Stellar mainnet
+    - Trigger `deploy-mainnet.yml` with required multi-sig Admin approvals; publish WASM hash and deployment tx ID in `contracts/registry.json` and public docs
+    - _Requirements: 10.4, 10.5_
+  - [ ] 15.3 Configure production infrastructure
+    - Set production environment variables (mainnet Horizon URL, production Anchor endpoint, production KYC keys, FCM credentials)
+    - Enable AES-256 encryption for PII fields in production DB
+    - Configure 99.5% uptime monitoring for Data_Feed API endpoint
+    - _Requirements: 1.7, 7.7_
+  - [ ] 15.4 Deploy PWA and dashboard to production CDN
+    - Build production assets; deploy to production CDN; verify Lighthouse score ≥80 on 3G simulation
+    - _Requirements: 9.1_
+  - [ ] 15.5 Publish OpenAPI spec and contract registry
+    - Ensure `openapi.yaml` is committed and up to date; ensure `contracts/registry.json` reflects mainnet addresses; publish changelog entry for v1.0.0
+    - _Requirements: 14.2, 14.4, 14.5_
+  - [ ] 15.6 Final checkpoint — production smoke tests pass
+    - Run smoke test suite against mainnet: register, submit report, check Fund_Pool balance, verify Data_Feed API responds with signed payload
+    - Ensure all tests pass, ask the user if questions arise.
+
+## Notes
+
+- Tasks marked with `*` are optional and can be skipped for a faster MVP
+- Each task references specific requirements for traceability
+- Checkpoints at phases 3, 4, 7, 13, 14, and 15 ensure incremental validation
+- Property tests validate universal correctness properties; unit tests validate specific examples and edge cases
+- The Soroban contracts (Rust) and API gateway/services (TypeScript/Node.js) and PWA/dashboard (React/TypeScript) are the three implementation languages used throughout
